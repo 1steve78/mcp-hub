@@ -22,12 +22,14 @@ type tagsResponse struct {
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
+	model      string
 }
 
 func NewClient(cfg config.OllamaConfig) *Client {
 
 	return &Client{
 		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
+		model:   cfg.DefaultModel,
 		httpClient: &http.Client{
 			Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second,
 		},

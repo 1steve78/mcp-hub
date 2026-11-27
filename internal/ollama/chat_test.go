@@ -133,7 +133,7 @@ func TestClient_Chat(t *testing.T) {
 				{Role: RoleUser, Content: "Hello"},
 			}
 
-			got, err := client.Chat(ctx, "qwen3:1.7b", messages)
+			got, err := client.Chat(ctx, messages, nil)
 
 			if tc.wantErrContain != "" || tc.wantErrIs != nil {
 				if err == nil {
@@ -151,8 +151,8 @@ func TestClient_Chat(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got != tc.wantReply {
-				t.Errorf("expected reply %q, got %q", tc.wantReply, got)
+			if got.Content != tc.wantReply {
+				t.Errorf("expected reply %q, got %q", tc.wantReply, got.Content)
 			}
 		})
 	}
