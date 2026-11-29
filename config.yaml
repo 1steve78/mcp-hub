@@ -5,4 +5,4 @@ app:
 ollama:
   base_url: "http://localhost:11434"
   default_model: "qwen3:1.7b"
-  timeout_seconds: 60
+  timeout_seconds: 180

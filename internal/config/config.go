@@ -37,7 +37,7 @@ func Load(path string) (*Config, error) {
 		Ollama: OllamaConfig{
 			BaseURL:        "http://localhost:11434",
 			DefaultModel:   "qwen3:1.7b",
-			TimeoutSeconds: 60,
+			TimeoutSeconds: 180,
 		},
 	}
 

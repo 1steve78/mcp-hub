@@ -43,6 +43,9 @@ func TestClient_Chat(t *testing.T) {
 				if req.Stream {
 					t.Errorf("expected stream=false, got true")
 				}
+				if got := req.Options.Temperature; got != 0.2 {
+					t.Errorf("expected temperature 0.2, got %v", got)
+				}
 				if req.Model != "qwen3:1.7b" {
 					t.Errorf("expected model qwen3:1.7b, got %q", req.Model)
 				}

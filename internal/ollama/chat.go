@@ -42,6 +42,11 @@ type ChatRequest struct {
 	Messages []Message              `json:"messages"`
 	Stream   bool                   `json:"stream"`
 	Tools    []tools.ToolDefinition `json:"tools,omitempty"`
+	Options  ChatOptions            `json:"options,omitempty"`
+}
+
+type ChatOptions struct {
+	Temperature float64 `json:"temperature"`
 }
 
 type ChatResponse struct {
@@ -58,6 +63,7 @@ func (c *Client) Chat(ctx context.Context, messages []Message, toolDefs []tools.
 		Messages: messages,
 		Stream:   false,
 		Tools:    toolDefs,
+		Options:  ChatOptions{Temperature: 0.2},
 	}
 
 	payload, err := json.Marshal(reqBody)

@@ -1,11 +1,16 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/1steve78/mcp-hub/internal/config"
 	"github.com/1steve78/mcp-hub/internal/ollama"
+	"github.com/1steve78/mcp-hub/internal/tools"
 )
 
 func TestResolveDefaultModel(t *testing.T) {
@@ -31,7 +36,7 @@ func TestResolveDefaultModel(t *testing.T) {
 			name:       "configured model is unavailable",
 			configured: "missing-model",
 			models:     models,
-			want:       "llama3.2:latest",
+			wantErr:    `configured Ollama model "missing-model" is not installed`,
 		},
 		{
 			name:       "no models are installed",
@@ -82,5 +87,75 @@ func TestAgentClearResetsHistory(t *testing.T) {
 	history = executor.History()
 	if len(history) != 1 {
 		t.Fatalf("expected clear to restore 1 system message, got %d", len(history))
+	}
+}
+
+func TestNewToolRegistryRegistersTools(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "docs", "readme.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	registry, err := newToolRegistry(root)
+	if err != nil {
+		t.Fatalf("newToolRegistry returned error: %v", err)
+	}
+
+	definitions := registry.Definitions()
+	if len(definitions) != 6 {
+		t.Fatalf("expected 6 registered tools, got %d", len(definitions))
+	}
+
+	var readFileSchema, searchFilesSchema tools.ParametersSchema
+	registeredNames := make(map[string]bool, len(definitions))
+	for _, definition := range definitions {
+		registeredNames[definition.Function.Name] = true
+		if definition.Function.Name == "read_file" {
+			readFileSchema = definition.Function.Parameters
+		}
+		if definition.Function.Name == "search_files" {
+			searchFilesSchema = definition.Function.Parameters
+		}
+	}
+	for _, name := range []string{"get_time", "list_files", "read_file", "search_files", "git_status", "git_diff"} {
+		if !registeredNames[name] {
+			t.Errorf("expected %q to be registered", name)
+		}
+	}
+	if len(readFileSchema.Required) != 1 || readFileSchema.Required[0] != "path" {
+		t.Fatalf("expected read_file schema to require path, got %#v", readFileSchema.Required)
+	}
+	if len(searchFilesSchema.Required) != 1 || searchFilesSchema.Required[0] != "query" {
+		t.Fatalf("expected search_files schema to require query, got %#v", searchFilesSchema.Required)
+	}
+
+	readFile, err := registry.Get("read_file")
+	if err != nil {
+		t.Fatalf("read_file was not registered: %v", err)
+	}
+	result := readFile.Execute(context.Background(), json.RawMessage(`{"path":"docs/readme.txt"}`))
+	if result.IsError || result.Content != "hello" {
+		t.Fatalf("unexpected read_file result: %#v", result)
+	}
+
+	listFiles, err := registry.Get("list_files")
+	if err != nil {
+		t.Fatalf("list_files was not registered: %v", err)
+	}
+	result = listFiles.Execute(context.Background(), json.RawMessage(`{"path":"docs"}`))
+	if result.IsError || result.Content != "readme.txt" {
+		t.Fatalf("unexpected list_files result: %#v", result)
+	}
+
+	searchFiles, err := registry.Get("search_files")
+	if err != nil {
+		t.Fatalf("search_files was not registered: %v", err)
+	}
+	result = searchFiles.Execute(context.Background(), json.RawMessage(`{"query":"hello","path":"docs"}`))
+	if result.IsError || result.Content != "docs/readme.txt:1\nhello" {
+		t.Fatalf("unexpected search_files result: %#v", result)
 	}
 }

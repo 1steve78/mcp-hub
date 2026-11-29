@@ -16,10 +16,21 @@ import (
 	"github.com/1steve78/mcp-hub/internal/agent"
 	"github.com/1steve78/mcp-hub/internal/config"
 	"github.com/1steve78/mcp-hub/internal/ollama"
+	"github.com/1steve78/mcp-hub/internal/security"
 	"github.com/1steve78/mcp-hub/internal/tools"
 )
 
-const systemPrompt = "You are MCP Hub, a helpful local-first coding assistant."
+const systemPrompt = `You are MCP Hub, a helpful local-first coding assistant.
+
+For repository questions, follow these rules:
+- For a repository overview, use list_files on the root and relevant subdirectories; do not describe the whole repository from a root-only listing.
+- Use search_files with literal terms inferred from the request to locate code. If a search has no matches, make another tool call with related terms before concluding. For database connection questions, try terms such as database/sql, sql.Open, and database.
+- Use read_file to inspect relevant matches before explaining file contents. Never reproduce or describe file contents that were not returned by read_file.
+- For working-tree questions, call git_status. If asked to summarize differences, also call git_diff.
+- Never call unrelated tools, such as get_time, for repository questions. Do not announce a future search or action; perform it using a tool call first.
+- Only report facts present in tool results. Never invent file contents, paths, or Git status. If a tool fails, explain the failure instead of guessing.
+
+All repository tools are read-only and restricted to the workspace.`
 
 func runChat(client *ollama.Client, ollamaCfg config.OllamaConfig, args []string) (string, error) {
 	fs := flag.NewFlagSet("chat", flag.ContinueOnError)
@@ -72,25 +83,28 @@ func runChat(client *ollama.Client, ollamaCfg config.OllamaConfig, args []string
 
 func resolveDefaultModel(configured string, models []ollama.Model) (string, error) {
 	configured = strings.TrimSpace(configured)
+	if len(models) == 0 {
+		return "", errors.New("no Ollama models are installed; install one with 'ollama pull <model>'")
+	}
+
 	for _, model := range models {
 		if strings.TrimSpace(model.Name) == configured && configured != "" {
 			return configured, nil
 		}
 	}
 
-	for _, model := range models {
-		if name := strings.TrimSpace(model.Name); name != "" {
-			return name, nil
-		}
-	}
-
-	return "", errors.New("no Ollama models are installed; install one with 'ollama pull <model>'")
+	return "", fmt.Errorf("configured Ollama model %q is not installed; install it with 'ollama pull %s' or pass --model", configured, configured)
 }
 
 func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig) (*agent.Agent, error) {
-	registry := tools.NewRegistry()
-	if err := registry.Register(tools.NewTimeTool()); err != nil {
-		return nil, fmt.Errorf("failed to register tools: %w", err)
+	workspaceRoot, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("failed to determine workspace root: %w", err)
+	}
+
+	registry, err := newToolRegistry(workspaceRoot)
+	if err != nil {
+		return nil, err
 	}
 
 	hooks := agent.Hooks{
@@ -110,6 +124,29 @@ func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig) (*agent.Agen
 	}
 
 	return agent.New(client, registry, systemPrompt, hooks), nil
+}
+
+func newToolRegistry(workspaceRoot string) (*tools.Registry, error) {
+	workspace, err := security.NewWorkspace(workspaceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize workspace: %w", err)
+	}
+
+	registry := tools.NewRegistry()
+	for _, tool := range []tools.Tool{
+		tools.NewTimeTool(),
+		tools.NewListFilesTool(workspace),
+		tools.NewReadFileTool(workspace),
+		tools.NewSearchFilesTool(workspace),
+		tools.NewGitStatusTool(workspace),
+		tools.NewGitDiffTool(workspace),
+	} {
+		if err := registry.Register(tool); err != nil {
+			return nil, fmt.Errorf("failed to register tool %q: %w", tool.Name(), err)
+		}
+	}
+
+	return registry, nil
 }
 
 func runChatREPL(executor *agent.Agent, timeout time.Duration) (string, error) {
