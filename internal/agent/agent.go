@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
+	"time"
 
+	"github.com/1steve78/mcp-hub/internal/logging"
 	"github.com/1steve78/mcp-hub/internal/ollama"
+	"github.com/1steve78/mcp-hub/internal/security"
 	"github.com/1steve78/mcp-hub/internal/tools"
 )
 
@@ -26,6 +30,12 @@ type Hooks struct {
 	OnToolResult       func(name string, res tools.Result)
 }
 
+type SecurityConfig struct {
+	Policy    *security.Policy
+	Approvals *security.ApprovalManager
+	Audit     *logging.AuditLogger
+}
+
 // Agent coordinates multi-turn LLM reasoning and tool execution.
 type Agent struct {
 	provider      ChatProvider
@@ -34,16 +44,22 @@ type Agent struct {
 	history       []ollama.Message
 	hooks         Hooks
 	systemPrompt  string
+	security      SecurityConfig
+	callSequence  uint64
 }
 
 // New creates a configured Agent instance.
-func New(provider ChatProvider, registry *tools.Registry, systemPrompt string, hooks Hooks) *Agent {
+func New(provider ChatProvider, registry *tools.Registry, systemPrompt string, hooks Hooks, securityConfig ...SecurityConfig) *Agent {
 	var history []ollama.Message
 	if systemPrompt != "" {
 		history = append(history, ollama.Message{
 			Role:    "system",
 			Content: systemPrompt,
 		})
+	}
+	var configuredSecurity SecurityConfig
+	if len(securityConfig) > 0 {
+		configuredSecurity = securityConfig[0]
 	}
 	return &Agent{
 		provider:      provider,
@@ -52,6 +68,7 @@ func New(provider ChatProvider, registry *tools.Registry, systemPrompt string, h
 		history:       history,
 		hooks:         hooks,
 		systemPrompt:  systemPrompt,
+		security:      configuredSecurity,
 	}
 }
 
@@ -125,24 +142,146 @@ func (a *Agent) Run(ctx context.Context, userPrompt string) (string, error) {
 	return "", fmt.Errorf("%w (%d)", ErrMaxIterationsReached, a.maxIterations)
 }
 
-func (a *Agent) executeSingleTool(ctx context.Context, tc ollama.ToolCall) tools.Result {
-	tool, err := a.registry.Get(tc.Function.Name)
-	if err != nil {
+func (a *Agent) executeSingleTool(ctx context.Context, tc ollama.ToolCall) (result tools.Result) {
+	started := time.Now()
+	callID := tc.ID
+	if callID == "" {
+		callID = fmt.Sprintf("call-%d", atomic.AddUint64(&a.callSequence, 1))
+	}
+
+	event := logging.AuditEvent{
+		Event:     "tool_execution",
+		Tool:      tc.Function.Name,
+		CallID:    callID,
+		Decision:  logging.DecisionLoggedDenied,
+		Approval:  logging.ApprovalPolicyBlocked,
+		Execution: logging.ExecutionSkipped,
+		SafeArgs:  make(map[string]any),
+	}
+	defer func() {
+		event.Duration = time.Since(started)
+		if event.Execution == logging.ExecutionSkipped {
+			event.Execution = logging.ExecutionSkipped
+		} else if result.IsError {
+			event.Execution = logging.ExecutionFailure
+		} else {
+			event.Execution = logging.ExecutionSuccess
+		}
+		if event.Decision == "" {
+			event.Decision = logging.DecisionLoggedDenied
+		}
+		if a.security.Audit != nil {
+			a.security.Audit.LogToolExecution(ctx, event)
+		}
+	}()
+
+	if _, err := a.registry.Get(tc.Function.Name); err != nil {
+		event.Reason = err.Error()
+		event.ErrorMsg = err.Error()
 		return tools.Result{
 			Content: err.Error(),
 			IsError: true,
 		}
 	}
 
-	// Validate that arguments (if present) are valid JSON before invoking the tool.
-	if len(tc.Function.Arguments) > 0 && !json.Valid(tc.Function.Arguments) {
+	if a.security.Policy == nil {
+		event.Reason = "security policy is not configured"
+		event.ErrorMsg = "security policy is not configured"
 		return tools.Result{
-			Content: fmt.Sprintf("malformed JSON arguments for tool %q", tc.Function.Name),
+			Content: "security policy is not configured",
 			IsError: true,
 		}
 	}
 
-	return tool.Execute(ctx, tc.Function.Arguments)
+	var args map[string]any
+	if len(tc.Function.Arguments) == 0 || string(tc.Function.Arguments) == "null" {
+		args = make(map[string]any)
+	} else if !json.Valid(tc.Function.Arguments) {
+		event.Reason = "malformed JSON arguments"
+		event.ErrorMsg = fmt.Sprintf("malformed JSON arguments for tool %q", tc.Function.Name)
+		return tools.Result{
+			Content: fmt.Sprintf("malformed JSON arguments for tool %q", tc.Function.Name),
+			IsError: true,
+		}
+	} else if err := json.Unmarshal(tc.Function.Arguments, &args); err != nil {
+		event.Reason = "invalid JSON object arguments"
+		event.ErrorMsg = err.Error()
+		return tools.Result{
+			Content: fmt.Sprintf("invalid JSON object arguments for tool %q: %v", tc.Function.Name, err),
+			IsError: true,
+		}
+	}
+
+	eval := a.security.Policy.Evaluate(security.ToolRequest{
+		ToolName: tc.Function.Name,
+		Args:     args,
+	})
+	event.Reason = eval.Reason
+	event.SafeArgs = args
+	if eval.SanitizedArgs != nil {
+		event.SafeArgs = eval.SanitizedArgs
+	}
+
+	if eval.Decision == security.DecisionAllow {
+		args = eval.SanitizedArgs
+		event.Decision = logging.DecisionLoggedAllowed
+		event.Approval = logging.ApprovalAutoAllowed
+	}
+
+	if a.security.Approvals != nil {
+		if err := a.security.Approvals.Authorize(
+			ctx,
+			callID,
+			security.ToolRequest{ToolName: tc.Function.Name, Args: args},
+			eval,
+			a.security.Policy.WorkspaceRoot(),
+		); err != nil {
+			event.ErrorMsg = err.Error()
+			event.Decision = logging.DecisionLoggedDenied
+			switch {
+			case eval.Decision == security.DecisionDeny:
+				event.Approval = logging.ApprovalPolicyBlocked
+			case errors.Is(err, security.ErrApprovalDenied):
+				event.Approval = logging.ApprovalUserDenied
+			case errors.Is(err, security.ErrNoApprovalPrompt):
+				event.Approval = logging.ApprovalPromptError
+			default:
+				event.Approval = logging.ApprovalPromptError
+			}
+			return tools.Result{Content: err.Error(), IsError: true}
+		}
+	} else if eval.Decision != security.DecisionAllow {
+		event.ErrorMsg = fmt.Sprintf("policy denied execution: %s", eval.Reason)
+		event.Decision = logging.DecisionLoggedDenied
+		event.Approval = logging.ApprovalPolicyBlocked
+		return tools.Result{
+			Content: fmt.Sprintf("policy denied execution: %s", eval.Reason),
+			IsError: true,
+		}
+	}
+
+	if eval.Decision == security.DecisionRequireApproval {
+		event.Decision = logging.DecisionLoggedAllowed
+		event.Approval = logging.ApprovalUserApproved
+	}
+
+	if eval.SanitizedArgs != nil {
+		sanitized, err := json.Marshal(eval.SanitizedArgs)
+		if err != nil {
+			event.ErrorMsg = err.Error()
+			return tools.Result{Content: fmt.Sprintf("failed to encode sanitized arguments: %v", err), IsError: true}
+		}
+		tc.Function.Arguments = sanitized
+	}
+
+	tool, _ := a.registry.Get(tc.Function.Name)
+	result = tool.Execute(ctx, tc.Function.Arguments)
+	event.Execution = logging.ExecutionSuccess
+	if result.IsError {
+		event.Execution = logging.ExecutionFailure
+		event.ErrorMsg = result.Content
+	}
+	return result
 }
 
 // History returns a copy of the current conversation messages.

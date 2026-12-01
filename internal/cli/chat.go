@@ -15,6 +15,7 @@ import (
 
 	"github.com/1steve78/mcp-hub/internal/agent"
 	"github.com/1steve78/mcp-hub/internal/config"
+	"github.com/1steve78/mcp-hub/internal/logging"
 	"github.com/1steve78/mcp-hub/internal/ollama"
 	"github.com/1steve78/mcp-hub/internal/security"
 	"github.com/1steve78/mcp-hub/internal/tools"
@@ -107,6 +108,15 @@ func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig) (*agent.Agen
 		return nil, err
 	}
 
+	workspace, err := security.NewWorkspace(workspaceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize security workspace: %w", err)
+	}
+	policy := security.DefaultPolicy(workspace)
+	prompter := NewTerminalPrompter(os.Stdin, os.Stdout)
+	approvals := security.NewApprovalManager(prompter)
+	audit := logging.NewAuditLogger(os.Stdout)
+
 	hooks := agent.Hooks{
 		OnAssistantThought: func(content string) {
 			fmt.Printf("\nThinking: %s\n", content)
@@ -123,7 +133,11 @@ func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig) (*agent.Agen
 		},
 	}
 
-	return agent.New(client, registry, systemPrompt, hooks), nil
+	return agent.New(client, registry, systemPrompt, hooks, agent.SecurityConfig{
+		Policy:    policy,
+		Approvals: approvals,
+		Audit:     audit,
+	}), nil
 }
 
 func newToolRegistry(workspaceRoot string) (*tools.Registry, error) {
