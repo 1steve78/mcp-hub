@@ -70,9 +70,12 @@ func TestAgentClearResetsHistory(t *testing.T) {
 		DefaultModel:   "test-model",
 		TimeoutSeconds: 1,
 	})
-	executor, err := newAgent(client, config.OllamaConfig{})
+	executor, manager, err := newAgent(client, config.OllamaConfig{}, nil)
 	if err != nil {
 		t.Fatalf("newAgent returned error: %v", err)
+	}
+	if err := manager.CloseAll(); err != nil {
+		t.Fatalf("closing MCP manager returned error: %v", err)
 	}
 
 	history := executor.History()

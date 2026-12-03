@@ -220,7 +220,7 @@ func mapCategoryToRisk(cat PermissionCategory) RiskLevel {
 	switch cat {
 	case PermWrite:
 		return RiskMedium
-	case PermExecute, PermDelete:
+	case PermExecute, PermDelete, PermMCP:
 		return RiskHigh
 	default:
 		return RiskLow

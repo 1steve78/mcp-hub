@@ -2,6 +2,7 @@ package security
 
 import (
 	"fmt"
+	"strings"
 )
 
 type PermissionCategory string
@@ -14,6 +15,7 @@ const (
 	PermWrite   PermissionCategory = "write"
 	PermExecute PermissionCategory = "execute"
 	PermDelete  PermissionCategory = "delete"
+	PermMCP     PermissionCategory = "mcp"
 )
 
 type Decision string
@@ -74,6 +76,7 @@ func DefaultPolicy(workspace *Workspace) *Policy {
 			PermWrite:   DecisionRequireApproval,
 			PermExecute: DecisionDeny,
 			PermDelete:  DecisionDeny,
+			PermMCP:     DecisionRequireApproval,
 		},
 		// Explicitly register which arguments represent filesystem paths per tool
 		pathArgKeys: map[string][]string{
@@ -99,6 +102,12 @@ func (p *Policy) Evaluate(req ToolRequest) EvaluationResult {
 	}
 
 	category, known := p.toolCategories[req.ToolName]
+	if !known {
+		serverName, toolName, namespaced := strings.Cut(req.ToolName, ".")
+		if namespaced && serverName != "" && toolName != "" {
+			category, known = PermMCP, true
+		}
+	}
 	if !known || category == PermUnknown {
 		return EvaluationResult{
 			Decision: DecisionDeny,

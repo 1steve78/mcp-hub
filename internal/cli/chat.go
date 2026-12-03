@@ -16,6 +16,7 @@ import (
 	"github.com/1steve78/mcp-hub/internal/agent"
 	"github.com/1steve78/mcp-hub/internal/config"
 	"github.com/1steve78/mcp-hub/internal/logging"
+	mcphub "github.com/1steve78/mcp-hub/internal/mcp"
 	"github.com/1steve78/mcp-hub/internal/ollama"
 	"github.com/1steve78/mcp-hub/internal/security"
 	"github.com/1steve78/mcp-hub/internal/tools"
@@ -33,7 +34,9 @@ For repository questions, follow these rules:
 
 All repository tools are read-only and restricted to the workspace.`
 
-func runChat(client *ollama.Client, ollamaCfg config.OllamaConfig, args []string) (string, error) {
+const mcpStartupTimeout = 30 * time.Second
+
+func runChat(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers []config.MCPServerConfig, args []string) (output string, runErr error) {
 	fs := flag.NewFlagSet("chat", flag.ContinueOnError)
 	modelFlag := fs.String("model", ollamaCfg.DefaultModel, "ollama model to use")
 	fs.StringVar(modelFlag, "m", ollamaCfg.DefaultModel, "Ollama model to use (shorthand)")
@@ -67,10 +70,15 @@ func runChat(client *ollama.Client, ollamaCfg config.OllamaConfig, args []string
 	timeout := time.Duration(ollamaCfg.TimeoutSeconds) * time.Second
 	ollamaCfg.DefaultModel = model
 	client = ollama.NewClient(ollamaCfg)
-	executor, err := newAgent(client, ollamaCfg)
+	executor, mcpManager, err := newAgent(client, ollamaCfg, mcpServers)
 	if err != nil {
 		return "", err
 	}
+	defer func() {
+		if err := mcpManager.CloseAll(); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("close MCP servers: %w", err))
+		}
+	}()
 
 	if prompt := strings.TrimSpace(strings.Join(fs.Args(), " ")); prompt != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -97,20 +105,48 @@ func resolveDefaultModel(configured string, models []ollama.Model) (string, erro
 	return "", fmt.Errorf("configured Ollama model %q is not installed; install it with 'ollama pull %s' or pass --model", configured, configured)
 }
 
-func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig) (*agent.Agent, error) {
+func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers []config.MCPServerConfig) (*agent.Agent, *mcphub.Manager, error) {
 	workspaceRoot, err := os.Getwd()
 	if err != nil {
-		return nil, fmt.Errorf("failed to determine workspace root: %w", err)
+		return nil, nil, fmt.Errorf("failed to determine workspace root: %w", err)
 	}
 
 	registry, err := newToolRegistry(workspaceRoot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	workspace, err := security.NewWorkspace(workspaceRoot)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize security workspace: %w", err)
+		return nil, nil, fmt.Errorf("failed to initialize security workspace: %w", err)
+	}
+
+	manager := mcphub.NewManager()
+	serverConfigs := make([]mcphub.ServerConfig, 0, len(mcpServers))
+	for _, server := range mcpServers {
+		serverConfigs = append(serverConfigs, mcphub.ServerConfig{
+			Name:      server.Name,
+			Transport: server.Transport,
+			Command:   server.Command,
+			Args:      server.Args,
+			Env:       server.Env,
+			Enabled:   server.Enabled,
+		})
+	}
+	if len(serverConfigs) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), mcpStartupTimeout)
+		err = manager.ConnectAll(ctx, serverConfigs)
+		if err == nil {
+			err = mcphub.RegisterTools(ctx, manager, registry)
+		}
+		cancel()
+		if err != nil {
+			startupErr := fmt.Errorf("initialize MCP tools: %w", err)
+			if closeErr := manager.CloseAll(); closeErr != nil {
+				startupErr = errors.Join(startupErr, fmt.Errorf("close MCP servers after startup failure: %w", closeErr))
+			}
+			return nil, nil, startupErr
+		}
 	}
 	policy := security.DefaultPolicy(workspace)
 	prompter := NewTerminalPrompter(os.Stdin, os.Stdout)
@@ -133,11 +169,12 @@ func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig) (*agent.Agen
 		},
 	}
 
-	return agent.New(client, registry, systemPrompt, hooks, agent.SecurityConfig{
+	executor := agent.New(client, registry, systemPrompt, hooks, agent.SecurityConfig{
 		Policy:    policy,
 		Approvals: approvals,
 		Audit:     audit,
-	}), nil
+	})
+	return executor, manager, nil
 }
 
 func newToolRegistry(workspaceRoot string) (*tools.Registry, error) {

@@ -46,7 +46,7 @@ func newSecurityTestAgent(t *testing.T, prompter security.ApprovalPrompter) (*Ag
 	}
 
 	registry := tools.NewRegistry()
-	for _, name := range []string{"read_file", "write_file", "run_command", "delete_file"} {
+	for _, name := range []string{"list_files", "read_file", "git_status", "write_file", "run_command", "delete_file"} {
 		if err := registry.Register(&testTool{name: name}); err != nil {
 			t.Fatal(err)
 		}
@@ -62,23 +62,36 @@ func newSecurityTestAgent(t *testing.T, prompter security.ApprovalPrompter) (*Ag
 }
 
 func TestExecuteSingleToolReadOnlyToolDoesNotRequireApproval(t *testing.T) {
-	prompter := &approvalPrompterStub{decision: security.ApprovalAllow}
-	a, registry, _ := newSecurityTestAgent(t, prompter)
-	readTool, _ := registry.Get("read_file")
-
-	result := a.executeSingleTool(context.Background(), ollama.ToolCall{
-		ID: "read-1",
-		Function: ollama.FunctionCall{
-			Name:      "read_file",
-			Arguments: json.RawMessage(`{"path":"file.txt"}`),
-		},
-	})
-
-	if result.IsError || readTool.(*testTool).executed != 1 {
-		t.Fatalf("unexpected read result: %#v", result)
+	tests := []struct {
+		name string
+		args string
+	}{
+		{name: "list_files", args: `{"path":"."}`},
+		{name: "read_file", args: `{"path":"file.txt"}`},
+		{name: "git_status", args: `{}`},
 	}
-	if len(prompter.requests) != 0 {
-		t.Fatal("read-only tool unexpectedly requested approval")
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prompter := &approvalPrompterStub{decision: security.ApprovalAllow}
+			a, registry, _ := newSecurityTestAgent(t, prompter)
+			tool, _ := registry.Get(tc.name)
+
+			result := a.executeSingleTool(context.Background(), ollama.ToolCall{
+				ID: tc.name + "-1",
+				Function: ollama.FunctionCall{
+					Name:      tc.name,
+					Arguments: json.RawMessage(tc.args),
+				},
+			})
+
+			if result.IsError || tool.(*testTool).executed != 1 {
+				t.Fatalf("unexpected %s result: %#v", tc.name, result)
+			}
+			if len(prompter.requests) != 0 {
+				t.Fatalf("%s unexpectedly requested approval", tc.name)
+			}
+		})
 	}
 }
 
@@ -143,6 +156,96 @@ func TestExecuteSingleToolShellAndDeleteRemainDenied(t *testing.T) {
 	if len(prompter.requests) != 0 {
 		t.Fatal("denied shell/delete operations unexpectedly requested approval")
 	}
+}
+
+func TestExecuteSingleToolRejectsOutsideWorkspacePath(t *testing.T) {
+	prompter := &approvalPrompterStub{decision: security.ApprovalAllow}
+	a, registry, _ := newSecurityTestAgent(t, prompter)
+	writeTool, _ := registry.Get("write_file")
+
+	result := a.executeSingleTool(context.Background(), ollama.ToolCall{
+		ID: "write-outside",
+		Function: ollama.FunctionCall{
+			Name:      "write_file",
+			Arguments: json.RawMessage(`{"path":"../../outside.txt","content":"no"}`),
+		},
+	})
+
+	if !result.IsError || writeTool.(*testTool).executed != 0 {
+		t.Fatalf("outside-workspace write unexpectedly executed: %#v", result)
+	}
+	if len(prompter.requests) != 0 {
+		t.Fatal("outside-workspace write unexpectedly requested approval")
+	}
+}
+
+func TestExecuteSingleToolRejectsUnknownPolicyTool(t *testing.T) {
+	prompter := &approvalPrompterStub{decision: security.ApprovalAllow}
+	a, registry, _ := newSecurityTestAgent(t, prompter)
+	unknownTool := &testTool{name: "unknown_tool"}
+	if err := registry.Register(unknownTool); err != nil {
+		t.Fatal(err)
+	}
+
+	result := a.executeSingleTool(context.Background(), ollama.ToolCall{
+		ID: "unknown-1",
+		Function: ollama.FunctionCall{
+			Name:      unknownTool.name,
+			Arguments: json.RawMessage(`{}`),
+		},
+	})
+
+	if !result.IsError || unknownTool.executed != 0 {
+		t.Fatalf("unknown policy tool unexpectedly executed: %#v", result)
+	}
+	if len(prompter.requests) != 0 {
+		t.Fatal("unknown policy tool unexpectedly requested approval")
+	}
+}
+
+func TestExecuteSingleToolMCPToolRequiresApproval(t *testing.T) {
+	t.Run("approved call executes", func(t *testing.T) {
+		prompter := &approvalPrompterStub{decision: security.ApprovalAllow}
+		a, registry, _ := newSecurityTestAgent(t, prompter)
+		mcpTool := &testTool{name: "filesystem.write_file"}
+		if err := registry.Register(mcpTool); err != nil {
+			t.Fatal(err)
+		}
+
+		result := a.executeSingleTool(context.Background(), ollama.ToolCall{
+			ID: "mcp-write-1",
+			Function: ollama.FunctionCall{
+				Name:      mcpTool.name,
+				Arguments: json.RawMessage(`{"path":"file.txt"}`),
+			},
+		})
+		if result.IsError || mcpTool.executed != 1 {
+			t.Fatalf("approved MCP tool did not execute: %#v", result)
+		}
+		if len(prompter.requests) != 1 || prompter.requests[0].RiskLevel != security.RiskHigh {
+			t.Fatalf("MCP approval requests = %#v, want one high-risk approval", prompter.requests)
+		}
+	})
+
+	t.Run("denied call does not execute", func(t *testing.T) {
+		prompter := &approvalPrompterStub{decision: security.ApprovalDeny}
+		a, registry, _ := newSecurityTestAgent(t, prompter)
+		mcpTool := &testTool{name: "filesystem.write_file"}
+		if err := registry.Register(mcpTool); err != nil {
+			t.Fatal(err)
+		}
+
+		result := a.executeSingleTool(context.Background(), ollama.ToolCall{
+			ID: "mcp-write-2",
+			Function: ollama.FunctionCall{
+				Name:      mcpTool.name,
+				Arguments: json.RawMessage(`{"path":"file.txt"}`),
+			},
+		})
+		if !result.IsError || mcpTool.executed != 0 {
+			t.Fatalf("denied MCP tool unexpectedly executed: %#v", result)
+		}
+	})
 }
 
 func TestExecuteSingleToolWritesAuditEvent(t *testing.T) {

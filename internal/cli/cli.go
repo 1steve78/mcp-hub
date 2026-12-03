@@ -46,7 +46,7 @@ func process(arg []string) (string, error) {
 
 	case "chat":
 		client := ollama.NewClient(cfg.Ollama)
-		return runChat(client, cfg.Ollama, arg[1:])
+		return runChat(client, cfg.Ollama, cfg.EnabledMCPServers(), arg[1:])
 
 	case "help":
 		return printHelp(), nil

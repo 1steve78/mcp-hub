@@ -6,3 +6,23 @@ ollama:
   base_url: "http://localhost:11434"
   default_model: "qwen3:1.7b"
   timeout_seconds: 180
+  
+mcp_servers:
+  - name: filesystem
+    transport: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-filesystem"
+      - "/home/yasin/projects/mcp-workspace"
+    enabled: true
+
+  - name: github
+    transport: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-github"
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_PERSONAL_ACCESS_TOKEN}"
+    enabled: false

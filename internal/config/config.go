@@ -12,8 +12,9 @@ import (
 )
 
 type Config struct {
-	App    AppConfig    `yaml:"app"`
-	Ollama OllamaConfig `yaml:"ollama"`
+	App        AppConfig         `yaml:"app"`
+	Ollama     OllamaConfig      `yaml:"ollama"`
+	MCPServers []MCPServerConfig `yaml:"mcp_servers"`
 }
 
 type AppConfig struct {
@@ -27,8 +28,16 @@ type OllamaConfig struct {
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
-func Load(path string) (*Config, error) {
+type MCPServerConfig struct {
+	Name      string            `yaml:"name"`
+	Transport string            `yaml:"transport"`
+	Command   string            `yaml:"command"`
+	Args      []string          `yaml:"args"`
+	Env       map[string]string `yaml:"env"`
+	Enabled   bool              `yaml:"enabled"`
+}
 
+func Load(path string) (*Config, error) {
 	cfg := &Config{
 		App: AppConfig{
 			Name:    "mcp-hub",
@@ -43,13 +52,10 @@ func Load(path string) (*Config, error) {
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("failed to read config file %s: %w", path, err)
-		}
-	} else {
-		if err := yaml.Unmarshal(data, cfg); err != nil {
-			return nil, fmt.Errorf("failed to parse config file: %w", err)
-		}
+		return nil, fmt.Errorf("read config file %q: %w", path, err)
+	}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse config YAML in %q: %w", path, err)
 	}
 
 	if val, ok := os.LookupEnv("MCP_HUB_OLLAMA_HOST"); ok {
@@ -67,7 +73,7 @@ func Load(path string) (*Config, error) {
 	}
 
 	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid configuration: %w", err)
+		return nil, fmt.Errorf("validate config: %w", err)
 	}
 	return cfg, nil
 }
@@ -90,5 +96,53 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("ollama.timeout_seconds must be greater than 0, got %d", c.Ollama.TimeoutSeconds)
 	}
 
+	seen := make(map[string]struct{}, len(c.MCPServers))
+
+	for i := range c.MCPServers {
+		srv := &c.MCPServers[i]
+		srv.Name = strings.TrimSpace(srv.Name)
+		srv.Transport = strings.TrimSpace(strings.ToLower(srv.Transport))
+		srv.Command = strings.TrimSpace(srv.Command)
+
+		if srv.Name == "" {
+			return fmt.Errorf("mcp_servers[%d]: 'name' is required", i)
+		}
+		if strings.Contains(srv.Name, ".") {
+			return fmt.Errorf("mcp_servers[%d] (%q): 'name' cannot contain '.' (reserved for tool namespacing)", i, srv.Name)
+		}
+		if _, exists := seen[srv.Name]; exists {
+			return fmt.Errorf("mcp_servers[%d]: duplicate server name %q", i, srv.Name)
+		}
+		seen[srv.Name] = struct{}{}
+
+		// Default to stdio if omitted, or validate explicitly.
+		if srv.Transport == "" {
+			srv.Transport = "stdio"
+		}
+		if srv.Transport != "stdio" {
+			return fmt.Errorf("mcp_servers[%d] (%q): unsupported transport %q (only 'stdio' is currently supported)", i, srv.Name, srv.Transport)
+		}
+
+		// Validate command even if disabled so broken configs fail fast.
+		if srv.Command == "" {
+			return fmt.Errorf("mcp_servers[%d] (%q): 'command' is required for stdio transport", i, srv.Name)
+		}
+
+		// Expand ${VAR} placeholders from host environment so secrets stay out of YAML.
+		for k, v := range srv.Env {
+			srv.Env[k] = os.ExpandEnv(v)
+		}
+	}
+
 	return nil
+}
+
+func (c *Config) EnabledMCPServers() []MCPServerConfig {
+	var enabled []MCPServerConfig
+	for _, srv := range c.MCPServers {
+		if srv.Enabled {
+			enabled = append(enabled, srv)
+		}
+	}
+	return enabled
 }
