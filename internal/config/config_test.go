@@ -101,3 +101,108 @@ func TestLoadValidatesMCPServerFields(t *testing.T) {
 		t.Fatalf("Load() error = %v, want MCP server name validation error", err)
 	}
 }
+
+func TestLoadWithLocalOverlaysConfigAndRespectsEnv(t *testing.T) {
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "config.yaml")
+	localPath := filepath.Join(dir, "config.local.yaml")
+
+	baseYAML := `app:
+  name: "mcp-hub"
+  version: "0.1.0-dev"
+ollama:
+  base_url: "http://localhost:11434"
+  default_model: "qwen3:1.7b"
+  timeout_seconds: 180
+mcp_servers:
+  - name: filesystem
+    command: npx
+    enabled: true
+`
+	localYAML := `ollama:
+  default_model: "browserpilot:3b"
+`
+	if err := os.WriteFile(basePath, []byte(baseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localPath, []byte(localYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadWithLocal(basePath, localPath)
+	if err != nil {
+		t.Fatalf("LoadWithLocal() error = %v", err)
+	}
+	if cfg.Ollama.DefaultModel != "browserpilot:3b" {
+		t.Errorf("DefaultModel = %q, want browserpilot:3b", cfg.Ollama.DefaultModel)
+	}
+	if cfg.Ollama.BaseURL != "http://localhost:11434" || cfg.Ollama.TimeoutSeconds != 180 {
+		t.Errorf("base ollama settings were lost: %#v", cfg.Ollama)
+	}
+	if len(cfg.MCPServers) != 1 || cfg.MCPServers[0].Name != "filesystem" {
+		t.Errorf("MCPServers = %#v, want preserved filesystem server", cfg.MCPServers)
+	}
+
+	t.Setenv("MCP_HUB_MODEL", "env-model")
+	cfg, err = LoadWithLocal(basePath, localPath)
+	if err != nil {
+		t.Fatalf("LoadWithLocal() with env error = %v", err)
+	}
+	if cfg.Ollama.DefaultModel != "env-model" {
+		t.Errorf("DefaultModel = %q, want env override", cfg.Ollama.DefaultModel)
+	}
+}
+
+func TestLoadWithLocalFallsBackWhenBaseMissingAndErrorsWhenBothMissing(t *testing.T) {
+	dir := t.TempDir()
+	missingBase := filepath.Join(dir, "config.yaml")
+	localPath := filepath.Join(dir, "config.local.yaml")
+
+	if _, err := LoadWithLocal(missingBase, localPath); err == nil {
+		t.Fatal("LoadWithLocal() error = nil when neither file exists")
+	}
+
+	if err := os.WriteFile(localPath, []byte("ollama:\n  default_model: \"local-only\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadWithLocal(missingBase, localPath)
+	if err != nil {
+		t.Fatalf("LoadWithLocal() error = %v, want fallback to local file", err)
+	}
+	if cfg.Ollama.DefaultModel != "local-only" {
+		t.Errorf("DefaultModel = %q, want local-only", cfg.Ollama.DefaultModel)
+	}
+}
+
+func TestResolveAndLoadExplicitSkipsLocalOverlay(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("ollama:\n  default_model: \"base\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.local.yaml"), []byte("ollama:\n  default_model: \"local\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	customPath := filepath.Join(dir, "custom.yaml")
+	if err := os.WriteFile(customPath, []byte("ollama:\n  default_model: \"explicit\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := ResolveAndLoad("")
+	if err != nil {
+		t.Fatalf("ResolveAndLoad(\"\") error = %v", err)
+	}
+	if cfg.Ollama.DefaultModel != "local" {
+		t.Errorf("default load model = %q, want local", cfg.Ollama.DefaultModel)
+	}
+
+	cfg, err = ResolveAndLoad(customPath)
+	if err != nil {
+		t.Fatalf("ResolveAndLoad(custom) error = %v", err)
+	}
+	if cfg.Ollama.DefaultModel != "explicit" {
+		t.Errorf("explicit load model = %q, want explicit", cfg.Ollama.DefaultModel)
+	}
+}

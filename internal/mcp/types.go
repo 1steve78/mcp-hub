@@ -5,6 +5,23 @@ import (
 	"strings"
 )
 
+type ServerState string
+
+const (
+	StateDisconnected ServerState = "Disconnected"
+	StateConnecting   ServerState = "Connecting"
+	StateConnected    ServerState = "Connected"
+	StateFailed       ServerState = "Failed"
+	StateDisabled     ServerState = "Disabled"
+)
+
+type ServerStatus struct {
+	Name      string      `json:"name"`
+	Transport string      `json:"transport"`
+	State     ServerState `json:"state"`
+	ToolCount int         `json:"tool_count"`
+	LastError string      `json:"last_error,omitempty"`
+}
 type ServerConfig struct {
 	Name      string
 	Transport string

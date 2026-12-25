@@ -97,10 +97,16 @@ func (p *TerminalPrompter) renderBox(req security.ApprovalRequest) {
 	border := strings.Repeat("─", boxWidth)
 
 	printRow := func(text string) {
-		if len(text) > boxWidth-2 {
-			text = text[:boxWidth-5] + "..."
+		runes := []rune(text)
+		if len(runes) > boxWidth-2 {
+			text = string(runes[:boxWidth-5]) + "..."
+			runes = []rune(text)
 		}
-		fmt.Fprintf(p.out, "│ %-*s │\n", boxWidth-2, text)
+		pad := boxWidth - 2 - len(runes)
+		if pad < 0 {
+			pad = 0
+		}
+		fmt.Fprintf(p.out, "│ %s%s │\n", text, strings.Repeat(" ", pad))
 	}
 
 	fmt.Fprintf(p.out, "\n┌%s┐\n", border)
@@ -114,12 +120,13 @@ func (p *TerminalPrompter) renderBox(req security.ApprovalRequest) {
 	printRow(fmt.Sprintf("Tool:      %s", req.ToolName))
 	printRow(fmt.Sprintf("Action:    %s (Risk: %s)", describeAction(req.Category), req.RiskLevel))
 
-	if target := extractDisplayTarget(req.Workspace, req.Args); target != "" {
+	target, targetKey := extractDisplayTarget(req.Workspace, req.Args)
+	if target != "" {
 		printRow(fmt.Sprintf("Resource:  %s", target))
 	}
 
 	// Render additional non-path arguments concisely
-	extraArgs := formatExtraArgs(req.Args)
+	extraArgs := formatExtraArgs(req.Args, targetKey)
 	for _, argLine := range extraArgs {
 		printRow(argLine)
 	}
@@ -146,7 +153,7 @@ func describeAction(cat security.PermissionCategory) string {
 	}
 }
 
-func extractDisplayTarget(workspace string, args map[string]any) string {
+func extractDisplayTarget(workspace string, args map[string]any) (string, string) {
 	for _, key := range []string{"path", "root", "file", "command"} {
 		val, ok := args[key]
 		if !ok {
@@ -159,23 +166,23 @@ func extractDisplayTarget(workspace string, args map[string]any) string {
 
 		if key != "command" && workspace != "" {
 			if rel, err := filepath.Rel(workspace, strVal); err == nil && !strings.HasPrefix(rel, "..") {
-				return rel
+				return rel, key
 			}
 		}
 
-		return strVal
+		return strVal, key
 	}
-	return ""
+	return "", ""
 }
 
-func formatExtraArgs(args map[string]any) []string {
+func formatExtraArgs(args map[string]any, displayedKey string) []string {
 	if len(args) == 0 {
 		return nil
 	}
 
 	keys := make([]string, 0, len(args))
 	for k := range args {
-		if k == "path" || k == "root" || k == " file" {
+		if k == displayedKey || k == "path" || k == "root" || k == "file" {
 			continue
 		}
 		keys = append(keys, k)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -87,7 +88,7 @@ func runChat(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers []
 		return executor.Run(ctx, prompt)
 	}
 
-	return runChatREPL(executor, timeout)
+	return runChatREPL(executor, mcpManager, timeout)
 }
 
 func resolveDefaultModel(configured string, models []ollama.Model) (string, error) {
@@ -122,17 +123,7 @@ func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers [
 	}
 
 	manager := mcphub.NewManager()
-	serverConfigs := make([]mcphub.ServerConfig, 0, len(mcpServers))
-	for _, server := range mcpServers {
-		serverConfigs = append(serverConfigs, mcphub.ServerConfig{
-			Name:      server.Name,
-			Transport: server.Transport,
-			Command:   server.Command,
-			Args:      server.Args,
-			Env:       server.Env,
-			Enabled:   server.Enabled,
-		})
-	}
+	serverConfigs := toMCPServerConfigs(mcpServers)
 	if len(serverConfigs) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), mcpStartupTimeout)
 		err = manager.ConnectAll(ctx, serverConfigs)
@@ -200,7 +191,7 @@ func newToolRegistry(workspaceRoot string) (*tools.Registry, error) {
 	return registry, nil
 }
 
-func runChatREPL(executor *agent.Agent, timeout time.Duration) (string, error) {
+func runChatREPL(executor *agent.Agent, manager *mcphub.Manager, timeout time.Duration) (string, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -209,19 +200,23 @@ func runChatREPL(executor *agent.Agent, timeout time.Duration) (string, error) {
 		_ = os.Stdin.Close()
 	}()
 
-	scanner := bufio.NewScanner(os.Stdin)
+	return runChatREPLWithIO(ctx, os.Stdin, os.Stdout, executor, manager, timeout)
+}
+
+func runChatREPLWithIO(ctx context.Context, in io.Reader, out io.Writer, executor *agent.Agent, manager *mcphub.Manager, timeout time.Duration) (string, error) {
+	scanner := bufio.NewScanner(in)
 	for {
-		fmt.Print("You > ")
+		fmt.Fprint(out, "You > ")
 		if !scanner.Scan() {
 			if ctx.Err() != nil {
-				fmt.Println("\nSession ended.")
+				fmt.Fprintln(out, "\nSession ended.")
 				return "", nil
 			}
 			if err := scanner.Err(); err != nil {
 				return "", fmt.Errorf("input error: %w", err)
 			}
 
-			fmt.Println("\nSession ended.")
+			fmt.Fprintln(out, "\nSession ended.")
 			return "", nil
 		}
 
@@ -232,12 +227,42 @@ func runChatREPL(executor *agent.Agent, timeout time.Duration) (string, error) {
 
 		switch input {
 		case "/exit", "/quit":
-			fmt.Println("\nSession ended.")
+			fmt.Fprintln(out, "\nSession ended.")
 			return "", nil
 
 		case "/clear":
 			executor.Clear()
-			fmt.Print("Conversation cleared.\n\n")
+			fmt.Fprint(out, "Conversation cleared.\n\n")
+			continue
+
+		case "/help":
+			fmt.Fprintln(out, "REPL Commands: /help, /servers, /tools, /clear, /exit, /quit")
+			fmt.Fprintln(out)
+			continue
+
+		case "/servers":
+			if manager == nil {
+				fmt.Fprint(out, "No MCP servers configured.\n\n")
+			} else {
+				fmt.Fprintf(out, "%s\n\n", formatServerStatuses(manager.ServerStatuses(), nil))
+			}
+			continue
+
+		case "/tools":
+			defs := executor.ToolDefinitions()
+			if len(defs) == 0 {
+				fmt.Fprint(out, "No tools registered.\n\n")
+			} else {
+				fmt.Fprintf(out, "Registered Tools (%d):\n", len(defs))
+				for _, def := range defs {
+					if desc := strings.TrimSpace(def.Function.Description); desc != "" {
+						fmt.Fprintf(out, "- %s: %s\n", def.Function.Name, desc)
+					} else {
+						fmt.Fprintf(out, "- %s\n", def.Function.Name)
+					}
+				}
+				fmt.Fprintln(out)
+			}
 			continue
 		}
 
@@ -249,15 +274,15 @@ func runChatREPL(executor *agent.Agent, timeout time.Duration) (string, error) {
 
 		if err != nil {
 			if ctx.Err() != nil {
-				fmt.Println("\nSession ended.")
+				fmt.Fprintln(out, "\nSession ended.")
 				return "", nil
 			}
 
-			fmt.Printf("Error: %v\n\n", err)
+			fmt.Fprintf(out, "Error: %v\n\n", err)
 			continue
 		}
 
-		fmt.Printf("\nMCP Hub > %s\n", reply)
-		fmt.Printf("Response received (%.2fs)\n\n", elapsed.Seconds())
+		fmt.Fprintf(out, "\nMCP Hub > %s\n", reply)
+		fmt.Fprintf(out, "Response received (%.2fs)\n\n", elapsed.Seconds())
 	}
 }

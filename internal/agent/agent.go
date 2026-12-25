@@ -291,6 +291,14 @@ func (a *Agent) History() []ollama.Message {
 	return out
 }
 
+// ToolDefinitions returns the sorted definitions of all registered tools.
+func (a *Agent) ToolDefinitions() []tools.ToolDefinition {
+	if a.registry == nil {
+		return nil
+	}
+	return a.registry.Definitions()
+}
+
 // Clear resets the agent to a new conversation while preserving its system prompt.
 func (a *Agent) Clear() {
 	a.history = nil

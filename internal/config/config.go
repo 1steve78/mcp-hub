@@ -37,8 +37,13 @@ type MCPServerConfig struct {
 	Enabled   bool              `yaml:"enabled"`
 }
 
-func Load(path string) (*Config, error) {
-	cfg := &Config{
+const (
+	DefaultConfigFile      = "config.yaml"
+	DefaultLocalConfigFile = "config.local.yaml"
+)
+
+func defaultConfig() *Config {
+	return &Config{
 		App: AppConfig{
 			Name:    "mcp-hub",
 			Version: "0.1.0-dev",
@@ -49,15 +54,20 @@ func Load(path string) (*Config, error) {
 			TimeoutSeconds: 180,
 		},
 	}
+}
 
+func applyYAMLFile(cfg *Config, path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read config file %q: %w", path, err)
+		return fmt.Errorf("read config file %q: %w", path, err)
 	}
 	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("parse config YAML in %q: %w", path, err)
+		return fmt.Errorf("parse config YAML in %q: %w", path, err)
 	}
+	return nil
+}
 
+func applyEnvOverrides(cfg *Config) error {
 	if val, ok := os.LookupEnv("MCP_HUB_OLLAMA_HOST"); ok {
 		cfg.Ollama.BaseURL = strings.TrimSpace(val)
 	}
@@ -67,15 +77,67 @@ func Load(path string) (*Config, error) {
 	if val, ok := os.LookupEnv("MCP_HUB_TIMEOUT"); ok {
 		timeout, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil {
-			return nil, fmt.Errorf("invalid MCP_HUB_TIMEOUT %q: must be an integer: %w", val, err)
+			return fmt.Errorf("invalid MCP_HUB_TIMEOUT %q: must be an integer: %w", val, err)
 		}
 		cfg.Ollama.TimeoutSeconds = timeout
 	}
+	return nil
+}
 
+func Load(path string) (*Config, error) {
+	cfg := defaultConfig()
+	if err := applyYAMLFile(cfg, path); err != nil {
+		return nil, err
+	}
+	if err := applyEnvOverrides(cfg); err != nil {
+		return nil, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("validate config: %w", err)
 	}
 	return cfg, nil
+}
+
+// LoadWithLocal loads basePath and overlays localPath on top when localPath exists.
+// If basePath does not exist but localPath does, localPath alone is loaded.
+func LoadWithLocal(basePath, localPath string) (*Config, error) {
+	cfg := defaultConfig()
+
+	baseErr := applyYAMLFile(cfg, basePath)
+	if baseErr != nil && !errors.Is(baseErr, os.ErrNotExist) {
+		return nil, baseErr
+	}
+
+	localLoaded := false
+	if strings.TrimSpace(localPath) != "" {
+		localErr := applyYAMLFile(cfg, localPath)
+		if localErr == nil {
+			localLoaded = true
+		} else if !errors.Is(localErr, os.ErrNotExist) {
+			return nil, localErr
+		}
+	}
+
+	if baseErr != nil && !localLoaded {
+		return nil, baseErr
+	}
+
+	if err := applyEnvOverrides(cfg); err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config: %w", err)
+	}
+	return cfg, nil
+}
+
+// ResolveAndLoad loads an explicit config file if provided, or falls back to
+// config.yaml overlaid with config.local.yaml if present.
+func ResolveAndLoad(explicitPath string) (*Config, error) {
+	if trimmed := strings.TrimSpace(explicitPath); trimmed != "" {
+		return Load(trimmed)
+	}
+	return LoadWithLocal(DefaultConfigFile, DefaultLocalConfigFile)
 }
 
 func (c *Config) Validate() error {

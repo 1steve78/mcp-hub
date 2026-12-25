@@ -1,14 +1,18 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/1steve78/mcp-hub/internal/agent"
 	"github.com/1steve78/mcp-hub/internal/config"
+	mcphub "github.com/1steve78/mcp-hub/internal/mcp"
 	"github.com/1steve78/mcp-hub/internal/ollama"
 	"github.com/1steve78/mcp-hub/internal/tools"
 )
@@ -160,5 +164,51 @@ func TestNewToolRegistryRegistersTools(t *testing.T) {
 	result = searchFiles.Execute(context.Background(), json.RawMessage(`{"query":"hello","path":"docs"}`))
 	if result.IsError || result.Content != "docs/readme.txt:1\nhello" {
 		t.Fatalf("unexpected search_files result: %#v", result)
+	}
+}
+
+type replFakeProvider struct {
+	reply string
+}
+
+func (p *replFakeProvider) Chat(_ context.Context, _ []ollama.Message, _ []tools.ToolDefinition) (ollama.Message, error) {
+	return ollama.Message{Role: ollama.RoleAssistant, Content: p.reply}, nil
+}
+
+func TestRunChatREPLWithIOHandlesSlashCommandsAndPrompts(t *testing.T) {
+	registry := tools.NewRegistry()
+	if err := registry.Register(tools.NewTimeTool()); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := mcphub.NewManager()
+	_ = manager.ConnectAll(context.Background(), []mcphub.ServerConfig{
+		{Name: "github", Transport: "stdio", Command: "npx", Enabled: false},
+	})
+
+	executor := agent.New(&replFakeProvider{reply: "Hello from mock model"}, registry, "system", agent.Hooks{})
+
+	input := strings.NewReader("/help\n/servers\n/tools\nhi there\n/clear\n/exit\n")
+	var output bytes.Buffer
+
+	_, err := runChatREPLWithIO(context.Background(), input, &output, executor, manager, 5*time.Second)
+	if err != nil {
+		t.Fatalf("runChatREPLWithIO() error = %v", err)
+	}
+
+	text := output.String()
+	for _, want := range []string{
+		"REPL Commands: /help, /servers, /tools, /clear, /exit, /quit",
+		"MCP Servers (1):",
+		"- github [Disabled]",
+		"Registered Tools (1):",
+		"- get_time:",
+		"MCP Hub > Hello from mock model",
+		"Conversation cleared.",
+		"Session ended.",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("REPL output missing %q:\n%s", want, text)
+		}
 	}
 }

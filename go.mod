@@ -1,6 +1,6 @@
 module github.com/1steve78/mcp-hub
 
-go 1.26.8
+go 1.26.1
 
 require (
 	github.com/modelcontextprotocol/go-sdk v1.9.0
