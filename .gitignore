@@ -1,6 +1,7 @@
 # Build artifacts
 mcp-hub
 bin/
+sandbox-worker/target/
 
 # Runtime logs
 .mcp-hub/
