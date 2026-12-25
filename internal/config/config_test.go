@@ -206,3 +206,27 @@ func TestResolveAndLoadExplicitSkipsLocalOverlay(t *testing.T) {
 		t.Errorf("explicit load model = %q, want explicit", cfg.Ollama.DefaultModel)
 	}
 }
+
+func TestLoadSupportsLoggingAuditFileAndEnvOverride(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("logging:\n  audit_file: logs/custom-audit.jsonl\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Logging.AuditFile != "logs/custom-audit.jsonl" {
+		t.Errorf("Logging.AuditFile = %q, want logs/custom-audit.jsonl", cfg.Logging.AuditFile)
+	}
+
+	t.Setenv("MCP_HUB_AUDIT_LOG", "/tmp/override-audit.jsonl")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() with env error = %v", err)
+	}
+	if cfg.Logging.AuditFile != "/tmp/override-audit.jsonl" {
+		t.Errorf("Logging.AuditFile = %q, want env override", cfg.Logging.AuditFile)
+	}
+}

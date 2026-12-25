@@ -2,12 +2,18 @@ package logging
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+const DefaultAuditLogFile = ".mcp-hub/audit.jsonl"
 
 type AuditDecision string
 
@@ -50,13 +56,11 @@ type AuditEvent struct {
 
 type AuditLogger struct {
 	logger *slog.Logger
+	mu     sync.Mutex
+	closer io.Closer
 }
 
-func NewAuditLogger(out io.Writer) *AuditLogger {
-	if out == nil {
-		out = os.Stdout
-	}
-
+func newAuditHandler(out io.Writer) slog.Handler {
 	opts := &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
@@ -72,10 +76,60 @@ func NewAuditLogger(out io.Writer) *AuditLogger {
 			return a
 		},
 	}
-	handler := slog.NewJSONHandler(out, opts)
-	return &AuditLogger{
-		logger: slog.New(handler),
+	return slog.NewJSONHandler(out, opts)
+}
+
+func NewAuditLogger(out io.Writer) *AuditLogger {
+	if out == nil {
+		out = os.Stdout
 	}
+
+	return &AuditLogger{
+		logger: slog.New(newAuditHandler(out)),
+	}
+}
+
+// NewFileAuditLogger writes structured JSON audit events to the dedicated file at path,
+// creating parent directories if needed and opening the file in append-only mode.
+func NewFileAuditLogger(path string) (*AuditLogger, error) {
+	cleaned := strings.TrimSpace(path)
+	if cleaned == "" {
+		return nil, errors.New("audit log file path cannot be empty")
+	}
+	cleaned = filepath.Clean(cleaned)
+
+	dir := filepath.Dir(cleaned)
+	if dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, fmt.Errorf("create audit log directory %q: %w", dir, err)
+		}
+	}
+
+	f, err := os.OpenFile(cleaned, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open audit log file %q: %w", cleaned, err)
+	}
+
+	return &AuditLogger{
+		logger: slog.New(newAuditHandler(f)),
+		closer: f,
+	}, nil
+}
+
+// Close closes the underlying audit log file if the logger owns one.
+func (a *AuditLogger) Close() error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	closer := a.closer
+	a.closer = nil
+	a.mu.Unlock()
+
+	if closer != nil {
+		return closer.Close()
+	}
+	return nil
 }
 
 func (a *AuditLogger) LogToolExecution(ctx context.Context, ev AuditEvent) {

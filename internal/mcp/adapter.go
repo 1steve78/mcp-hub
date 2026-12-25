@@ -115,6 +115,13 @@ func (a *Adapter) Execute(ctx context.Context, rawArgs json.RawMessage) tools.Re
 	return tools.Result{Content: content, IsError: isError}
 }
 
+func isQualifiedMCPToolName(name string) bool {
+	return strings.Contains(name, ".")
+}
+
+// RegisterTools discovers tools from all connected servers in manager and syncs
+// valid adapters into registry, returning any partial discovery or adapter errors
+// without discarding healthy servers' tools.
 func RegisterTools(ctx context.Context, manager *Manager, registry *tools.Registry) error {
 	if manager == nil {
 		return errors.New("MCP manager cannot be nil")
@@ -123,18 +130,45 @@ func RegisterTools(ctx context.Context, manager *Manager, registry *tools.Regist
 		return errors.New("tool registry cannot be nil")
 	}
 
+	var errs []error
 	discovered, err := manager.ListAllTools(ctx)
 	if err != nil {
-		return fmt.Errorf("discover MCP tools: %w", err)
+		errs = append(errs, fmt.Errorf("discover MCP tools: %w", err))
 	}
-	for _, tool := range discovered {
+	if syncErr := syncToolsList(manager, registry, discovered); syncErr != nil {
+		errs = append(errs, syncErr)
+	}
+	return errors.Join(errs...)
+}
+
+// SyncCachedTools synchronizes registry with the manager's cached MCP tools,
+// removing stale MCP tools from disconnected/failed servers and adding/updating
+// tools from currently connected servers.
+func SyncCachedTools(manager *Manager, registry *tools.Registry) error {
+	if manager == nil {
+		return errors.New("MCP manager cannot be nil")
+	}
+	if registry == nil {
+		return errors.New("tool registry cannot be nil")
+	}
+
+	return syncToolsList(manager, registry, manager.CachedTools())
+}
+
+func syncToolsList(manager *Manager, registry *tools.Registry, mcpTools []Tool) error {
+	var errs []error
+	replacements := make([]tools.Tool, 0, len(mcpTools))
+	for _, tool := range mcpTools {
 		adapter, err := NewAdapter(manager, tool)
 		if err != nil {
-			return fmt.Errorf("create adapter for %q: %w", tool.QualifiedName, err)
+			errs = append(errs, fmt.Errorf("create adapter for %q: %w", tool.QualifiedName, err))
+			continue
 		}
-		if err := registry.Register(adapter); err != nil {
-			return fmt.Errorf("register MCP tool %q: %w", tool.QualifiedName, err)
-		}
+		replacements = append(replacements, adapter)
 	}
-	return nil
+
+	if err := registry.SyncMatching(isQualifiedMCPToolName, replacements); err != nil {
+		errs = append(errs, fmt.Errorf("sync MCP tools: %w", err))
+	}
+	return errors.Join(errs...)
 }

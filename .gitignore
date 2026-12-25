@@ -2,6 +2,9 @@
 mcp-hub
 bin/
 
+# Runtime logs
+.mcp-hub/
+
 # Environment & secrets
 .env
 .env.*

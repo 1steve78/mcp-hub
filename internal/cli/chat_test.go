@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,18 +71,22 @@ func TestResolveDefaultModel(t *testing.T) {
 }
 
 func TestAgentClearResetsHistory(t *testing.T) {
+	t.Chdir(t.TempDir())
+
 	client := ollama.NewClient(config.OllamaConfig{
 		BaseURL:        "http://localhost:11434",
 		DefaultModel:   "test-model",
 		TimeoutSeconds: 1,
 	})
-	executor, manager, err := newAgent(client, config.OllamaConfig{}, nil)
+	executor, _, cleanup, err := newAgent(client, config.OllamaConfig{}, nil, config.LoggingConfig{})
 	if err != nil {
 		t.Fatalf("newAgent returned error: %v", err)
 	}
-	if err := manager.CloseAll(); err != nil {
-		t.Fatalf("closing MCP manager returned error: %v", err)
-	}
+	defer func() {
+		if err := cleanup(); err != nil {
+			t.Fatalf("cleanup returned error: %v", err)
+		}
+	}()
 
 	history := executor.History()
 	if len(history) != 1 {
@@ -210,5 +216,158 @@ func TestRunChatREPLWithIOHandlesSlashCommandsAndPrompts(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("REPL output missing %q:\n%s", want, text)
 		}
+	}
+}
+
+func TestNewAgentDegradesGracefullyAndWritesAuditToFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	turn := 0
+	mockOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			http.NotFound(w, r)
+			return
+		}
+		turn++
+		w.Header().Set("Content-Type", "application/json")
+		var msg ollama.Message
+		if turn == 1 {
+			msg = ollama.Message{
+				Role: ollama.RoleAssistant,
+				ToolCalls: []ollama.ToolCall{{
+					ID: "call-time-1",
+					Function: ollama.FunctionCall{
+						Name:      "get_time",
+						Arguments: json.RawMessage(`{}`),
+					},
+				}},
+			}
+		} else {
+			msg = ollama.Message{
+				Role:    ollama.RoleAssistant,
+				Content: "Checked the current time.",
+			}
+		}
+		_ = json.NewEncoder(w).Encode(ollama.ChatResponse{
+			Model:   "test-model",
+			Message: msg,
+			Done:    true,
+		})
+	}))
+	defer mockOllama.Close()
+
+	client := ollama.NewClient(config.OllamaConfig{
+		BaseURL:        mockOllama.URL,
+		DefaultModel:   "test-model",
+		TimeoutSeconds: 5,
+	})
+	servers := []config.MCPServerConfig{
+		{
+			Name:      "broken",
+			Transport: "stdio",
+			Command:   "mcp-hub-missing-binary",
+			Enabled:   true,
+		},
+		{
+			Name:      "github",
+			Transport: "stdio",
+			Command:   "npx",
+			Enabled:   false,
+		},
+	}
+
+	executor, manager, cleanup, err := newAgent(client, config.OllamaConfig{}, servers, config.LoggingConfig{})
+	if err != nil {
+		t.Fatalf("newAgent() should degrade gracefully on failed MCP server, got error: %v", err)
+	}
+	cleaned := false
+	defer func() {
+		if !cleaned && cleanup != nil {
+			_ = cleanup()
+		}
+	}()
+
+	statuses := manager.ServerStatuses()
+	if len(statuses) != 2 {
+		t.Fatalf("ServerStatuses() count = %d, want 2", len(statuses))
+	}
+	if statuses[0].Name != "broken" || statuses[0].State != mcphub.StateFailed {
+		t.Errorf("statuses[0] = %#v, want broken [Failed]", statuses[0])
+	}
+	if statuses[1].Name != "github" || statuses[1].State != mcphub.StateDisabled {
+		t.Errorf("statuses[1] = %#v, want github [Disabled]", statuses[1])
+	}
+
+	hasGetTime := false
+	for _, def := range executor.ToolDefinitions() {
+		if def.Function.Name == "get_time" {
+			hasGetTime = true
+			break
+		}
+	}
+	if !hasGetTime {
+		t.Fatal("built-in get_time tool missing after degraded MCP startup")
+	}
+
+	// Capture stdout while running REPL and executing get_time to verify audit JSON
+	// is written to the dedicated file and does not interleave with stdout output.
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+
+	var replOut bytes.Buffer
+	_, replErr := runChatREPLWithIO(
+		context.Background(),
+		strings.NewReader("/servers\nwhat time is it\n/exit\n"),
+		&replOut,
+		executor,
+		manager,
+		5*time.Second,
+	)
+
+	_ = w.Close()
+	os.Stdout = oldStdout
+	var capturedStdout bytes.Buffer
+	_, _ = capturedStdout.ReadFrom(r)
+	_ = r.Close()
+
+	if replErr != nil {
+		t.Fatalf("runChatREPLWithIO() error = %v", replErr)
+	}
+	text := replOut.String()
+	for _, want := range []string{
+		"Warning: 1 MCP server(s) failed to connect",
+		"- broken [Failed]",
+		"- github [Disabled]",
+		"MCP Hub > Checked the current time.",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("REPL output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(capturedStdout.String(), `"tool_execution"`) {
+		t.Fatalf("stdout leaked audit JSON:\n%s", capturedStdout.String())
+	}
+
+	if err := cleanup(); err != nil {
+		t.Fatalf("cleanup() error = %v", err)
+	}
+	cleaned = true
+
+	expectedAuditPath := filepath.Join(dir, ".mcp-hub", "audit.jsonl")
+	rawAudit, readErr := os.ReadFile(expectedAuditPath)
+	if readErr != nil {
+		t.Fatalf("expected audit log file at %s: %v", expectedAuditPath, readErr)
+	}
+	var auditRecord map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(rawAudit), &auditRecord); err != nil {
+		t.Fatalf("invalid audit JSON %q: %v", string(rawAudit), err)
+	}
+	if auditRecord["event"] != "tool_execution" || auditRecord["tool"] != "get_time" {
+		t.Fatalf("unexpected audit record: %#v", auditRecord)
 	}
 }

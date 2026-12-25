@@ -2,12 +2,14 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"sync"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -41,8 +43,13 @@ func (c *Client) Connect(ctx context.Context) error {
 	if c.cfg.Command == "" {
 		return fmt.Errorf("server %q has empty command", c.cfg.Name)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	cmd := exec.CommandContext(ctx, c.cfg.Command, c.cfg.Args...)
+	// Do not tie the long-lived child process lifetime to the short-lived
+	// startup/handshake context; Close() manages process shutdown cleanly.
+	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
 
 	if len(c.cfg.Env) > 0 {
 		cmd.Env = os.Environ()
@@ -64,6 +71,33 @@ func (c *Client) Connect(ctx context.Context) error {
 
 	c.session = session
 	return nil
+}
+
+// Ping verifies that the underlying MCP server session is still alive and responsive.
+func (c *Client) Ping(ctx context.Context) error {
+	c.mu.RLock()
+	session := c.session
+	c.mu.RUnlock()
+
+	if session == nil {
+		return fmt.Errorf("client %q is not connected", c.cfg.Name)
+	}
+
+	err := session.Ping(ctx, nil)
+	if err == nil {
+		return nil
+	}
+
+	var rpcErr *jsonrpc.Error
+	if errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeMethodNotFound {
+		// Protocol versions >= 2026-07-28 remove ping; verify liveness via ListTools.
+		if _, listErr := session.ListTools(ctx, nil); listErr != nil {
+			return fmt.Errorf("health check failed for %q: %w", c.cfg.Name, listErr)
+		}
+		return nil
+	}
+
+	return fmt.Errorf("ping failed for %q: %w", c.cfg.Name, err)
 }
 
 func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {

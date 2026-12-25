@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,12 @@ func TestMain(m *testing.M) {
 }
 
 func runHelperMCPServer() {
+	if failUntil := os.Getenv("MCP_HELPER_FAIL_UNTIL_FILE"); failUntil != "" {
+		if _, err := os.Stat(failUntil); err != nil {
+			os.Exit(1)
+		}
+	}
+
 	server := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "helper-mcp", Version: "1.0.0"}, nil)
 	type echoIn struct {
 		Message string `json:"message" jsonschema:"Message to echo"`
@@ -220,5 +227,165 @@ func TestManagerLiveStdioServerLifecycleAndRegistryIntegration(t *testing.T) {
 	statuses = manager.ServerStatuses()
 	if statuses[1].State != StateDisconnected || statuses[1].ToolCount != 0 {
 		t.Fatalf("helper status after CloseServer = %#v, want Disconnected", statuses[1])
+	}
+}
+
+func TestConnectAllKeepsSubprocessAliveAfterStartupContextCancelled(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
+	}
+
+	manager := NewManager()
+	defer func() { _ = manager.CloseAll() }()
+
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
+	err = manager.ConnectAll(startupCtx, []ServerConfig{{
+		Name:      "helper",
+		Transport: "stdio",
+		Command:   exe,
+		Env:       map[string]string{"GO_WANT_MCP_HELPER_PROCESS": "1"},
+		Enabled:   true,
+	}})
+	cancelStartup()
+	if err != nil {
+		t.Fatalf("ConnectAll() error = %v", err)
+	}
+
+	callCtx, cancelCall := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelCall()
+	res, err := manager.CallTool(callCtx, "helper.echo", map[string]any{"message": "still alive"})
+	if err != nil {
+		t.Fatalf("CallTool() after startup ctx cancel error = %v", err)
+	}
+	if len(res.Content) != 1 || res.Content[0] != "echo: still alive" {
+		t.Fatalf("CallTool() content = %#v, want 'echo: still alive'", res.Content)
+	}
+}
+
+func TestHealthMonitorDetectsFailureAutoReconnectsAndSyncsRegistry(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
+	}
+
+	readyFile := filepath.Join(t.TempDir(), "server.ready")
+
+	manager := NewManager()
+	defer func() { _ = manager.CloseAll() }()
+
+	registry := tools.NewRegistry()
+	if err := registry.Register(tools.NewTimeTool()); err != nil {
+		t.Fatal(err)
+	}
+
+	connectCtx, cancelConnect := context.WithTimeout(context.Background(), 10*time.Second)
+	err = manager.ConnectAll(connectCtx, []ServerConfig{
+		{
+			Name:      "helper",
+			Transport: "stdio",
+			Command:   exe,
+			Env: map[string]string{
+				"GO_WANT_MCP_HELPER_PROCESS": "1",
+				"MCP_HELPER_FAIL_UNTIL_FILE": readyFile,
+			},
+			Enabled: true,
+		},
+		{
+			Name:      "disabled",
+			Transport: "stdio",
+			Command:   "mcp-hub-command-that-does-not-exist",
+			Enabled:   false,
+		},
+	})
+	cancelConnect()
+	if err == nil {
+		t.Fatal("ConnectAll() error = nil, want initial failure for gated helper")
+	}
+
+	if err := SyncCachedTools(manager, registry); err != nil {
+		t.Fatalf("SyncCachedTools() error = %v", err)
+	}
+	if _, err := registry.Get("get_time"); err != nil {
+		t.Fatalf("built-in get_time tool missing: %v", err)
+	}
+	if _, err := registry.Get("helper.echo"); err == nil {
+		t.Fatal("helper.echo should not be registered while server is Failed")
+	}
+
+	// Make the gated server healthy, then start the monitor with fast intervals.
+	if err := os.WriteFile(readyFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	monitorCtx, cancelMonitor := context.WithCancel(context.Background())
+	defer cancelMonitor()
+	manager.StartHealthMonitor(monitorCtx, HealthCheckConfig{
+		Interval:       25 * time.Millisecond,
+		Timeout:        5 * time.Second,
+		InitialBackoff: 25 * time.Millisecond,
+		MaxBackoff:     100 * time.Millisecond,
+		OnToolsChanged: func(_ []Tool) {
+			_ = SyncCachedTools(manager, registry)
+		},
+	})
+
+	deadline := time.Now().Add(8 * time.Second)
+	reconnected := false
+	for time.Now().Before(deadline) {
+		if _, err := registry.Get("helper.echo"); err == nil {
+			reconnected = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !reconnected {
+		t.Fatalf("server did not auto-reconnect; statuses=%#v", manager.ServerStatuses())
+	}
+
+	statuses := manager.ServerStatuses()
+	if statuses[0].Name != "disabled" || statuses[0].State != StateDisabled {
+		t.Fatalf("disabled server status = %#v, want StateDisabled", statuses[0])
+	}
+	if statuses[1].Name != "helper" || statuses[1].State != StateConnected || statuses[1].ToolCount != 1 {
+		t.Fatalf("helper status after reconnect = %#v, want Connected", statuses[1])
+	}
+
+	// Simulate an unexpected connection drop on the live client.
+	client, err := manager.GetClient("helper")
+	if err != nil {
+		t.Fatalf("GetClient(helper) error = %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("client.Close() error = %v", err)
+	}
+
+	// Stop monitor briefly to observe the Failed transition cleanly via CheckHealth,
+	// then verify CheckHealth recovers it on the next cycle after backoff.
+	manager.StopHealthMonitor()
+	if changed := manager.CheckHealth(context.Background()); !changed {
+		t.Fatal("CheckHealth() after connection drop = false, want true")
+	}
+	if err := SyncCachedTools(manager, registry); err != nil {
+		t.Fatalf("SyncCachedTools() after drop error = %v", err)
+	}
+	if _, err := registry.Get("helper.echo"); err == nil {
+		t.Fatal("stale helper.echo remained in registry after health failure")
+	}
+	if _, err := registry.Get("get_time"); err != nil {
+		t.Fatalf("built-in get_time should remain after MCP sync: %v", err)
+	}
+
+	// Immediate CheckHealth before InitialBackoff elapses should respect backoff.
+	if changed := manager.CheckHealth(context.Background()); changed {
+		t.Fatal("CheckHealth() reconnected before backoff window elapsed")
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	if changed := manager.CheckHealth(context.Background()); !changed {
+		t.Fatalf("CheckHealth() after backoff did not reconnect; statuses=%#v", manager.ServerStatuses())
+	}
+	if _, err := registry.Get("helper.echo"); err != nil {
+		t.Fatalf("helper.echo missing after reconnect: %v", err)
 	}
 }

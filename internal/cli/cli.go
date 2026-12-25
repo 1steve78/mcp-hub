@@ -51,7 +51,7 @@ func process(arg []string) (string, error) {
 
 	case "chat":
 		client := ollama.NewClient(cfg.Ollama)
-		return runChat(client, cfg.Ollama, cfg.MCPServers, rest[1:])
+		return runChat(client, cfg.Ollama, cfg.MCPServers, cfg.Logging, rest[1:])
 
 	case "servers":
 		return runServers(cfg, rest[1:])

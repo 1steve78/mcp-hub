@@ -37,6 +37,51 @@ func (r *Registry) Register(t Tool) error {
 	return nil
 }
 
+// SyncMatching atomically replaces every registered tool whose name satisfies match
+// with the provided replacements, leaving all non-matching tools untouched.
+func (r *Registry) SyncMatching(match func(name string) bool, replacements []Tool) error {
+	if match == nil {
+		return fmt.Errorf("match predicate cannot be nil")
+	}
+
+	next := make(map[string]Tool, len(replacements))
+	for _, t := range replacements {
+		if t == nil {
+			return fmt.Errorf("cannot register nil tool")
+		}
+		name := t.Name()
+		if name == "" {
+			return fmt.Errorf("cannot register tool with empty name")
+		}
+		if !match(name) {
+			return fmt.Errorf("replacement tool %q does not satisfy match predicate", name)
+		}
+		if _, dup := next[name]; dup {
+			return fmt.Errorf("duplicate replacement tool %q", name)
+		}
+		next[name] = t
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for name := range next {
+		if _, exists := r.tools[name]; exists && !match(name) {
+			return fmt.Errorf("tool %q conflicts with existing non-matching tool", name)
+		}
+	}
+
+	for name := range r.tools {
+		if match(name) {
+			delete(r.tools, name)
+		}
+	}
+	for name, t := range next {
+		r.tools[name] = t
+	}
+	return nil
+}
+
 func (r *Registry) Definitions() []ToolDefinition {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

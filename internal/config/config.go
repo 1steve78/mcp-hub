@@ -14,7 +14,12 @@ import (
 type Config struct {
 	App        AppConfig         `yaml:"app"`
 	Ollama     OllamaConfig      `yaml:"ollama"`
+	Logging    LoggingConfig     `yaml:"logging"`
 	MCPServers []MCPServerConfig `yaml:"mcp_servers"`
+}
+
+type LoggingConfig struct {
+	AuditFile string `yaml:"audit_file"`
 }
 
 type AppConfig struct {
@@ -80,6 +85,9 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid MCP_HUB_TIMEOUT %q: must be an integer: %w", val, err)
 		}
 		cfg.Ollama.TimeoutSeconds = timeout
+	}
+	if val, ok := os.LookupEnv("MCP_HUB_AUDIT_LOG"); ok {
+		cfg.Logging.AuditFile = strings.TrimSpace(val)
 	}
 	return nil
 }

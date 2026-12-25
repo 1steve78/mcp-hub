@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -108,5 +110,66 @@ func TestAuditLoggerNilAndSanitizeEmpty(t *testing.T) {
 	}
 	if got := SanitizeArgsForAudit(map[string]any{}); got != nil {
 		t.Errorf("SanitizeArgsForAudit(empty) = %#v, want nil", got)
+	}
+}
+
+func TestNewFileAuditLoggerWritesAndAppendsJSONLines(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "nested", "audit.jsonl")
+
+	logger1, err := NewFileAuditLogger(logPath)
+	if err != nil {
+		t.Fatalf("NewFileAuditLogger(1) error = %v", err)
+	}
+	logger1.LogToolExecution(context.Background(), AuditEvent{
+		Tool:      "read_file",
+		CallID:    "call-1",
+		Decision:  DecisionLoggedAllowed,
+		Approval:  ApprovalAutoAllowed,
+		Execution: ExecutionSuccess,
+	})
+	if err := logger1.Close(); err != nil {
+		t.Fatalf("Close(1) error = %v", err)
+	}
+	// Closing twice should be idempotent.
+	if err := logger1.Close(); err != nil {
+		t.Fatalf("Close(1) second call error = %v", err)
+	}
+
+	logger2, err := NewFileAuditLogger(logPath)
+	if err != nil {
+		t.Fatalf("NewFileAuditLogger(2) error = %v", err)
+	}
+	logger2.LogToolExecution(context.Background(), AuditEvent{
+		Tool:      "write_file",
+		CallID:    "call-2",
+		Decision:  DecisionLoggedDenied,
+		Approval:  ApprovalUserDenied,
+		Execution: ExecutionSkipped,
+	})
+	if err := logger2.Close(); err != nil {
+		t.Fatalf("Close(2) error = %v", err)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", logPath, err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 audit lines, got %d:\n%s", len(lines), string(raw))
+	}
+
+	for i, wantCall := range []string{"call-1", "call-2"} {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil {
+			t.Fatalf("line %d invalid JSON %q: %v", i, lines[i], err)
+		}
+		if rec["call_id"] != wantCall {
+			t.Errorf("line %d call_id = %v, want %q", i, rec["call_id"], wantCall)
+		}
+	}
+
+	if _, err := NewFileAuditLogger("   "); err == nil {
+		t.Fatal("NewFileAuditLogger(empty) error = nil, want error")
 	}
 }

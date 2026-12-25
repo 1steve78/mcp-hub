@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -37,7 +38,7 @@ All repository tools are read-only and restricted to the workspace.`
 
 const mcpStartupTimeout = 30 * time.Second
 
-func runChat(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers []config.MCPServerConfig, args []string) (output string, runErr error) {
+func runChat(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers []config.MCPServerConfig, loggingCfg config.LoggingConfig, args []string) (output string, runErr error) {
 	fs := flag.NewFlagSet("chat", flag.ContinueOnError)
 	modelFlag := fs.String("model", ollamaCfg.DefaultModel, "ollama model to use")
 	fs.StringVar(modelFlag, "m", ollamaCfg.DefaultModel, "Ollama model to use (shorthand)")
@@ -71,17 +72,22 @@ func runChat(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers []
 	timeout := time.Duration(ollamaCfg.TimeoutSeconds) * time.Second
 	ollamaCfg.DefaultModel = model
 	client = ollama.NewClient(ollamaCfg)
-	executor, mcpManager, err := newAgent(client, ollamaCfg, mcpServers)
+	executor, mcpManager, cleanup, err := newAgent(client, ollamaCfg, mcpServers, loggingCfg)
 	if err != nil {
 		return "", err
 	}
 	defer func() {
-		if err := mcpManager.CloseAll(); err != nil {
-			runErr = errors.Join(runErr, fmt.Errorf("close MCP servers: %w", err))
+		if cleanup != nil {
+			if closeErr := cleanup(); closeErr != nil {
+				runErr = errors.Join(runErr, closeErr)
+			}
 		}
 	}()
 
 	if prompt := strings.TrimSpace(strings.Join(fs.Args(), " ")); prompt != "" {
+		if notice := formatMCPStartupFailures(mcpManager.ServerStatuses()); notice != "" {
+			fmt.Fprintln(os.Stderr, notice)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
@@ -106,43 +112,46 @@ func resolveDefaultModel(configured string, models []ollama.Model) (string, erro
 	return "", fmt.Errorf("configured Ollama model %q is not installed; install it with 'ollama pull %s' or pass --model", configured, configured)
 }
 
-func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers []config.MCPServerConfig) (*agent.Agent, *mcphub.Manager, error) {
+func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers []config.MCPServerConfig, loggingCfg config.LoggingConfig) (*agent.Agent, *mcphub.Manager, func() error, error) {
 	workspaceRoot, err := os.Getwd()
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to determine workspace root: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to determine workspace root: %w", err)
 	}
 
 	registry, err := newToolRegistry(workspaceRoot)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	workspace, err := security.NewWorkspace(workspaceRoot)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to initialize security workspace: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to initialize security workspace: %w", err)
+	}
+
+	auditPath := resolveAuditLogPath(workspaceRoot, loggingCfg.AuditFile)
+	audit, err := logging.NewFileAuditLogger(auditPath)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to initialize audit log %q: %w", auditPath, err)
 	}
 
 	manager := mcphub.NewManager()
 	serverConfigs := toMCPServerConfigs(mcpServers)
 	if len(serverConfigs) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), mcpStartupTimeout)
-		err = manager.ConnectAll(ctx, serverConfigs)
-		if err == nil {
-			err = mcphub.RegisterTools(ctx, manager, registry)
-		}
+		// Degrade gracefully: keep connected servers and surface any failures in /servers.
+		_ = manager.ConnectAll(ctx, serverConfigs)
+		_ = mcphub.SyncCachedTools(manager, registry)
 		cancel()
-		if err != nil {
-			startupErr := fmt.Errorf("initialize MCP tools: %w", err)
-			if closeErr := manager.CloseAll(); closeErr != nil {
-				startupErr = errors.Join(startupErr, fmt.Errorf("close MCP servers after startup failure: %w", closeErr))
-			}
-			return nil, nil, startupErr
-		}
+
+		manager.StartHealthMonitor(context.Background(), mcphub.HealthCheckConfig{
+			OnToolsChanged: func(_ []mcphub.Tool) {
+				_ = mcphub.SyncCachedTools(manager, registry)
+			},
+		})
 	}
 	policy := security.DefaultPolicy(workspace)
 	prompter := NewTerminalPrompter(os.Stdin, os.Stdout)
 	approvals := security.NewApprovalManager(prompter)
-	audit := logging.NewAuditLogger(os.Stdout)
 
 	hooks := agent.Hooks{
 		OnAssistantThought: func(content string) {
@@ -165,7 +174,51 @@ func newAgent(client *ollama.Client, ollamaCfg config.OllamaConfig, mcpServers [
 		Approvals: approvals,
 		Audit:     audit,
 	})
-	return executor, manager, nil
+	cleanup := func() error {
+		var errs []error
+		if closeErr := manager.CloseAll(); closeErr != nil {
+			errs = append(errs, fmt.Errorf("close MCP servers: %w", closeErr))
+		}
+		if closeErr := audit.Close(); closeErr != nil {
+			errs = append(errs, fmt.Errorf("close audit log: %w", closeErr))
+		}
+		return errors.Join(errs...)
+	}
+	return executor, manager, cleanup, nil
+}
+
+func resolveAuditLogPath(workspaceRoot, configuredPath string) string {
+	path := strings.TrimSpace(configuredPath)
+	if path == "" {
+		path = filepath.FromSlash(logging.DefaultAuditLogFile)
+	}
+	if !filepath.IsAbs(path) {
+		return filepath.Join(workspaceRoot, path)
+	}
+	return path
+}
+
+func formatMCPStartupFailures(statuses []mcphub.ServerStatus) string {
+	var failed []mcphub.ServerStatus
+	for _, st := range statuses {
+		if st.State == mcphub.StateFailed {
+			failed = append(failed, st)
+		}
+	}
+	if len(failed) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Warning: %d MCP server(s) failed to connect (type /servers for details):", len(failed))
+	for _, st := range failed {
+		if st.LastError != "" {
+			fmt.Fprintf(&b, "\n- %s [%s]: %s", st.Name, st.State, st.LastError)
+		} else {
+			fmt.Fprintf(&b, "\n- %s [%s]", st.Name, st.State)
+		}
+	}
+	return b.String()
 }
 
 func newToolRegistry(workspaceRoot string) (*tools.Registry, error) {
@@ -204,6 +257,12 @@ func runChatREPL(executor *agent.Agent, manager *mcphub.Manager, timeout time.Du
 }
 
 func runChatREPLWithIO(ctx context.Context, in io.Reader, out io.Writer, executor *agent.Agent, manager *mcphub.Manager, timeout time.Duration) (string, error) {
+	if manager != nil {
+		if notice := formatMCPStartupFailures(manager.ServerStatuses()); notice != "" {
+			fmt.Fprintf(out, "%s\n\n", notice)
+		}
+	}
+
 	scanner := bufio.NewScanner(in)
 	for {
 		fmt.Fprint(out, "You > ")

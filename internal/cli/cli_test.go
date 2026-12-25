@@ -2,10 +2,14 @@ package cli
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/1steve78/mcp-hub/internal/ollama"
 )
 
 func TestExtractConfigFlag(t *testing.T) {
@@ -192,5 +196,65 @@ mcp_servers: []
 	}
 	if strings.Contains(jsonOut, "super-secret-value") {
 		t.Fatalf("servers JSON leaked env secret: %s", jsonOut)
+	}
+}
+
+func TestProcessChatStartsCleanlyWithDisabledAndFailedMCPServers(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	mockOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []ollama.Model{{Name: "test-model"}},
+			})
+		case "/api/chat":
+			_ = json.NewEncoder(w).Encode(ollama.ChatResponse{
+				Model:   "test-model",
+				Message: ollama.Message{Role: ollama.RoleAssistant, Content: "Ready despite MCP failure."},
+				Done:    true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockOllama.Close()
+
+	cfgYAML := `ollama:
+  base_url: "` + mockOllama.URL + `"
+  default_model: "test-model"
+  timeout_seconds: 10
+logging:
+  audit_file: "logs/chat-audit.jsonl"
+mcp_servers:
+  - name: broken_disabled
+    transport: stdio
+    command: mcp-hub-nonexistent-disabled
+    enabled: false
+  - name: broken_enabled
+    transport: stdio
+    command: mcp-hub-nonexistent-enabled
+    enabled: true
+`
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := process([]string{"chat", "hello"})
+	if err != nil {
+		t.Fatalf("process(chat) failed on degraded MCP startup: %v", err)
+	}
+	if out != "Ready despite MCP failure." {
+		t.Errorf("chat output = %q, want mocked reply", out)
+	}
+
+	srvOut, err := process([]string{"servers"})
+	if err != nil {
+		t.Fatalf("process(servers) error = %v", err)
+	}
+	if !strings.Contains(srvOut, "- broken_disabled [Disabled]") || !strings.Contains(srvOut, "- broken_enabled [Failed]") {
+		t.Fatalf("unexpected servers status output:\n%s", srvOut)
 	}
 }
